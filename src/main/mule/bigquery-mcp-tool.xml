@@ -1,0 +1,270 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:bigquery="http://www.mulesoft.org/schema/mule/bigquery"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/bigquery http://www.mulesoft.org/schema/mule/bigquery/current/mule-bigquery.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <configuration-properties file="config.properties"/>
+
+    <http:listener-config name="HTTP_Listener_config">
+        <http:listener-connection host="${http.host}" port="${http.port}"/>
+    </http:listener-config>
+
+    <!-- BigQuery Config using JWT Connection -->
+    <bigquery:config name="BigQuery_Config">
+        <bigquery:jwt-connection
+            projectId="${bigquery.projectId}"
+            privateKeyId="${bigquery.privateKeyId}"
+            privateKey="${bigquery.privateKey}"
+            issuer="${bigquery.serviceAccountEmail}"/>
+    </bigquery:config>
+
+    <!-- MCP Server Flow -->
+    <flow name="mcp-server-flow">
+        <http:listener config-ref="HTTP_Listener_config" path="/mcp"/>
+
+        <ee:transform>
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+                    output application/json
+                    ---
+                    payload]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="mcpRequest"><![CDATA[%dw 2.0
+                    output application/java
+                    ---
+                    payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <choice>
+            <when expression="#[vars.mcpRequest.method == 'tools/list']">
+                <flow-ref name="list-tools-flow"/>
+            </when>
+            <when expression="#[vars.mcpRequest.method == 'tools/call' and vars.mcpRequest.params.name == 'get-invoice-details']">
+                <flow-ref name="get-invoice-details-flow"/>
+            </when>
+            <otherwise>
+                <ee:transform>
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+                            output application/json
+                            ---
+                            {
+                                jsonrpc: "2.0",
+                                id: vars.mcpRequest.id,
+                                error: {
+                                    code: -32601,
+                                    message: "Method not found: " ++ vars.mcpRequest.method
+                                }
+                            }]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <error-handler>
+            <on-error-propagate type="ANY">
+                <ee:transform>
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+                            output application/json
+                            ---
+                            {
+                                jsonrpc: "2.0",
+                                id: vars.mcpRequest.id default null,
+                                error: {
+                                    code: -32000,
+                                    message: "Server error: " ++ (error.description default "Unknown error")
+                                }
+                            }]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+    <!-- List Tools Flow -->
+    <flow name="list-tools-flow">
+        <ee:transform>
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+                    output application/json
+                    ---
+                    {
+                        jsonrpc: "2.0",
+                        id: vars.mcpRequest.id,
+                        result: {
+                            tools: [
+                                {
+                                    name: "get-invoice-details",
+                                    description: "Query invoices from Google BigQuery. Supports filtering by account name (case-insensitive partial match) or contract ID (exact match). At least one parameter is required.",
+                                    inputSchema: {
+                                        "type": "object",
+                                        properties: {
+                                            accountName: {
+                                                "type": "string",
+                                                description: "Account name to search for (case-insensitive partial match)"
+                                            },
+                                            contractId: {
+                                                "type": "string",
+                                                description: "Contract ID to search for (exact match)"
+                                            }
+                                        },
+                                        anyOf: [
+                                            {required: ["accountName"]},
+                                            {required: ["contractId"]}
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- Get Invoices Flow -->
+    <flow name="get-invoice-details-flow">
+        <ee:transform>
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+                    output application/java
+                    ---
+                    {
+                        accountName: vars.mcpRequest.params.arguments.accountName default null,
+                        contractId: vars.mcpRequest.params.arguments.contractId default null
+                    }]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <choice>
+            <when expression="#[payload.accountName == null and payload.contractId == null]">
+                <ee:transform>
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+                            output application/json
+                            ---
+                            {
+                                jsonrpc: "2.0",
+                                id: vars.mcpRequest.id,
+                                error: {
+                                    code: -32602,
+                                    message: "Invalid params: At least one of accountName or contractId is required"
+                                }
+                            }]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <flow-ref name="build-and-execute-query-flow"/>
+            </otherwise>
+        </choice>
+    </flow>
+
+    <!-- Build and Execute Query Flow -->
+    <flow name="build-and-execute-query-flow">
+        <ee:transform>
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+                    output application/java
+                    var accountName = payload.accountName
+                    var contractId = payload.contractId
+                    var projectId = p('bigquery.projectId')
+                    var dataset = p('bigquery.dataset')
+                    var table = p('bigquery.table')
+                    var baseQuery = "SELECT invoice_number, account_name, contract_id, amount, issued_date, due_date, payment_status, region, owner_email FROM `" ++ projectId ++ "." ++ dataset ++ "." ++ table ++ "`"
+                    var whereClause = if (accountName != null and contractId != null)
+                        " WHERE LOWER(account_name) LIKE '%" ++ lower(accountName) ++ "%' AND contract_id = '" ++ contractId ++ "'"
+                    else if (accountName != null)
+                        " WHERE LOWER(account_name) LIKE '%" ++ lower(accountName) ++ "%'"
+                    else if (contractId != null)
+                        " WHERE contract_id = '" ++ contractId ++ "'"
+                    else
+                        ""
+                    ---
+                    baseQuery ++ whereClause ++ " ORDER BY issued_date DESC"]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="sqlQuery"><![CDATA[%dw 2.0
+                    output application/java
+                    ---
+                    payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" message="#[payload]"/>
+
+        <bigquery:query config-ref="BigQuery_Config">
+            <bigquery:query-values-content><![CDATA[#[payload]]]></bigquery:query-values-content>
+        </bigquery:query>
+
+        <ee:transform>
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+                    output application/json
+                    ---
+                    {
+                        jsonrpc: "2.0",
+                        id: vars.mcpRequest.id,
+                        result: {
+                            content: [
+                                {
+                                    "type": "text",
+                                    text: write(payload map (row) -> {
+                                        invoiceNumber: row.invoice_number,
+                                        accountName: row.account_name,
+                                        contractId: row.contract_id,
+                                        amount: row.amount,
+                                        issuedDate: row.issued_date as String,
+                                        dueDate: row.due_date as String,
+                                        paymentStatus: row.payment_status,
+                                        region: row.region,
+                                        ownerEmail: row.owner_email
+                                    }, "application/json", {indent: false})
+                                }
+                            ]
+                        }
+                    }]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" message='#["Query completed successfully"]'/>
+
+        <error-handler>
+            <on-error-propagate type="ANY">
+                <logger level="ERROR" message="#[error.description]"/>
+                <ee:transform>
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+                            output application/json
+                            ---
+                            {
+                                jsonrpc: "2.0",
+                                id: vars.mcpRequest.id,
+                                error: {
+                                    code: -32000,
+                                    message: "BigQuery error: " ++ (error.description default "Unknown error"),
+                                    data: {
+                                        "type": error.errorType.identifier default "UNKNOWN",
+                                        description: error.description default "",
+                                        detailedMessage: error.detailedDescription default "",
+                                        cause: error.cause.message default "",
+                                        errorType: error.errorType.namespace default "" ++ ":" ++ error.errorType.identifier default ""
+                                    }
+                                }
+                            }]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>
